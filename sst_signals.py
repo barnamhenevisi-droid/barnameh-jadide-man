@@ -1,0 +1,304 @@
+"""OCR text signals per stack for the SST rules: bAV / Unterstützungskasse (AMB / AMU), DÄV (AMD) and email (E00 / A01).
+
+Streams the OCR cache of the batch once, marks per page which patterns match, and writes one row per stack with
+the number of pages per signal and the email pages (MID:pdf page). Email pages (email, letter and up to 2
+continuation pages) come from email_pages.py; the E00 / A01 phrases are searched only in the newest message on
+them, which may run on into the continuation pages. Run datamatrix_signals first: its cache tells which pages are
+AXA forms or Technikblätter, and those are never email pages. The report shows, per signal group, the share of
+stacks per SST that have the signal and, when datamatrix_signals has run for the batch, how far the bAV signals
+reach the AMB/AMU stacks without kzbAV.
+"""
+
+import argparse
+import re
+
+import pandas as pd
+
+from ..training.config import PipelineConfig
+from .datamatrix_signals import load_pages
+from .email_pages import code_pages, email_kinds, in_pdf_order, normalise, ocr_rows, page_features
+
+# All patterns run on normalised text (lower case, umlauts folded, whitespace collapsed).
+# Page signals: searched on the whole page. Technikblatt field labels are printed on every standard Technikblatt,
+# so a field pattern always needs the value, not only the label.
+PAGE_SIGNALS = {
+    "routing_bav": r"routing ?: ?bav\b",
+    # "durchf\w{0,2}hrungsweg": OCR reads ü also as "o" ("durchfohrungsweg")
+    "dfw_direktversicherung": r"durchf\w{0,2}hrungsweg ?: ?direktversicherung",
+    "dfw_unterstuetzungskasse": r"durchf\w{0,2}hrungsweg ?: ?unterstu(?:e)?tzungskasse",
+    "vn_unterstuetzungskasse": r"unterstu(?:e)?tzungskasse axa e\. ?v",
+    "finanzierung_ag": r"finanzierungsart ?: ?ag\b",
+    "any_unterstuetzungskasse": r"unterstu(?:e)?tzungskasse",  # not for rules: 60 % of AMB and up to 27 % of A00
+    # Antrag form title of a Rückdeckung for any U-Kasse, e.g. "u.di Unterstützungskasse für den Dienstleistungsbereich
+    # e.V." (vn_unterstuetzungskasse only knows "Unterstützungskasse AXA e.V."). In rule amu_ocr (Maral): always AMU.
+    "amu_rueckdeckung_ukasse": r"ruckdeckungsversicherung der .{0,40}unterstu(?:e)?tzungskasse",
+    # bAV markers on the Antrag form and in the email, for AMB stacks whose Technikblatt cannot be read
+    # A00 (old batch): form title and § 100 EStG 0.0 %, § 3 Nr. 63 up to 0.6 %, Entgeltumwandlung 0.5-1.2 %.
+    "bav_form_direktversicherung": r"direktversicherung mit anwendung des",  # form title of the bAV Antrag
+    # newer form title marked by the business: "bAV easyInvest als Direktversicherung nach § 3 Nr. 63 EStG".
+    # Not for rules yet: measure on AMB / E00 / A01 first.
+    "bav_als_direktversicherung": r"\bals ?direktversicherung",
+    # OCR drops the spaces and the "§" and reads "100" as "1oo": "oder100estg", "5 1oo estg", "nachg3nr.63estg"
+    "bav_estg_100": r"(?<!\d)1[0o]{2} ?estg",
+    "bav_estg_3_63": r"(?<!\d)3 ?nr\.? ?63 ?estg",  # not for rules: anywhere in the text, also in E00 / AME / A01
+    # § 3 Nr. 63 EStG only in the title of the bAV Antrag form: "Relax bAVRente Comfort / bAV easyInvest als
+    # Direktversicherung nach § 3 Nr. 63 EStG", "Relax Rente Comfort / Direktversicherung nach § 3 Nr. 63 EStG",
+    # "Direktversicherung mit Anwendung des § 3 Nr. 63 EStG". The product name is left out: the same product is also a
+    # Rückdeckung (AMU). New batch, stacks with it: AMB 2006, AMU 27, A01 8, AME 8, AMD 5, E00 4.
+    "bav_title_3_63": r"direktversicherung.{0,30}3 ?nr\.? ?63 ?estg",
+    "bav_entgeltumwandlung": r"entgeltumwandlung",  # not for rules: up to 1.2 % of A00
+    "daev_name": r"deutsche a(?:e)?rzteversicherung",
+    "daev_gesellschaft": r"gesellschaft ?: ?da(?:e)?v\b",  # "DBV" (logo in AXA signatures) does not match
+    # printed Technikblatt "Gesellschaft: AXA": never DÄV. DÄV from OCR with broken / no TB: AMD 0 of 135 have it.
+    "gesellschaft_axa": r"gesellschaft ?: ?axa\b",
+    # DÄV distribution: Deutsche Ärzte Finanz, apoFinanz, email domains of the DÄV
+    # not for rules: 51-80 % of A00, the distribution names appear in standard texts of AXA forms
+    "daev_vertrieb": r"deutsche a(?:e)?rzte ?finanz|a(?:e)?rzte-finanz|apo ?-?finanz|a(?:e)?rzteversicherung\.de",
+    # DÄV distribution only as the email sender ([^:] stops at "Empfaenger:"), e.g. ...@aerzte-finanz.de
+    "daev_sender": r"absender ?:[^:]{0,150}(?:a(?:e)?rzte-?finanz|a(?:e)?rzteversicherung|apo-?finanz)",
+    "email_header": r"absender ?:.*empfa(?:e)?nger ?:",  # an email page; not an E00 signal by itself
+    # title of the AXA Antrag form: an Antrag is in the stack even when no AXA01 code was read (rule a01_no_axa_form)
+    # "antrag ?auf ?abschluss": OCR garbles the rest after the checkbox of the DÄV form; no_tb + DÄV stacks: AMD 153 of
+    # 162 have it, A01 19 of 114.
+    "antrag_form_text": r"antrag ?auf ?abschluss",
+}
+# Reply to an AXA Nachbearbeitung (A01): the AXA email or letter is quoted on the email page, so the whole page is
+# searched, not only the newest message. Subject line of the AXA email and the first sentence of the AXA letter.
+NACHBEARBEITUNG_REPLY = re.compile(r"antragsbearbeitung an vm|nachbearbeitung zu einem von ihnen eingereichten")
+# The newest message ends at the first "Von:" / "From:". When the text before it holds no greeting and no closing,
+# it is only a print header and the first "Von:" starts the newest email itself: then it ends at the second one.
+MESSAGE_MARKERS = re.compile(r"sehr geehrte|hallo|guten (?:tag|morgen)|\bliebe|\bgruss(?:e|en|t)?\b|\b(?:mfg|vg|lg)\b")
+# quoted_chain: a quoted older email ("Von: ... Gesendet:"). Searched on every page: in long emails the quoted
+# email often starts on the page after the email header.
+QUOTED_CHAIN = r"\b(?:von|from) ?:.*\b(?:gesendet|sent) ?:"
+# Phrases: only on the newest message of an email page (and its continuation pages), so older emails in the
+# chain do not count.
+# reminder_phrase = any of the reminder phrases.
+REMINDER_PHRASES = {
+    # not for rules (sst_rules.E00_SIGNALS): rem_noch_mal, rem_erneut, rem_nicht_auffindbar, rem_wann_wird,
+    # rem_sachstand, rem_bereits_gesendet
+    "rem_noch_mal": r"noch ?mal",
+    "rem_erneut": r"erneut",
+    "rem_nicht_auffindbar": r"nicht auffindbar",
+    "rem_wann_wird": r"wann wird",
+    "rem_erinner": r"erinner",
+    "rem_sachstand": r"sachstand",
+    "rem_bereits_gesendet": r"bereits .{0,40}(?:zugesandt|ubersandt|ubermittelt|gesendet|eingereicht|zugestellt)",
+    # status questions, from E00 emails without "erinnern"
+    "rem_bearbeitungsstand": r"bearbeitungsstand",
+    "rem_keine_police": r"keine police|fehlt (?:uns )?noch (?:wie vor )?die police|bereits policiert",
+    "rem_keine_rueckmeldung": r"keine ru(?:e)?ckmeldung",
+}
+# Supplementary documents (A01), from A01 emails. "nachbearbeitung" also appears in some E00 emails.
+SUPPLEMENT_PHRASES = {
+    "sup_nachbearbeitung": r"nachbearbeitung",
+    "sup_erganzend": r"erganz(?:ende|ten) (?:angaben|unterlage)",
+    "sup_fehlend": r"(?:noch )?fehlende(?:n)? (?:unterlagen|dokumente|technikbl|seite|unterschrift)|noch fehlend",
+    # not for rules: as the only A01 signal 15 A01 right, 13 A00 wrong
+    "sup_weitere_unterlagen": r"(?:weitere|angeforderten|benotigten) (?:unterlagen|dokumente)",
+    # not when it is only announced in the same sentence ("wird nachgereicht", "werden wir nachreichen")
+    "sup_nachtraglich": r"nachtraglich|(?:^|[.!?])(?:(?!\bwird\b|\bwerden?\b)[^.!?])*(?:nachgereicht|nachreich)"
+                        r"(?!\w* (?:wird|werden?)\b)",
+    # from A01 email pages without the phrases above; not for rules: as the only A01 signal
+    # sup_erganzt 2 A01 right / 5 A00 wrong, sup_wie_gewunscht 5 A01 right / 15 A00 wrong
+    "sup_erganzt": r"\berganzt\b",  # "Gesundheitsfragen von VN ergänzt"
+    "sup_wie_gewunscht": r"wie (?:von ihnen )?(?:gewunscht|angefordert)",  # "anbei wie von Ihnen gewünscht ..."
+    "sup_veranlassung": r"weitere veranlassung",  # not for rules: also usual when a new Antrag is sent
+}
+QUOTE_START = re.compile(r"\b(?:von|from) ?:")
+GROUPS = {
+    "bAV / Unterstuetzungskasse (AMB / AMU)": ["routing_bav", "dfw_direktversicherung", "dfw_unterstuetzungskasse",
+                                               "vn_unterstuetzungskasse", "finanzierung_ag", "any_unterstuetzungskasse",
+                                               "amu_rueckdeckung_ukasse"],
+    "bAV markers on the Antrag form and email (AMB)": ["bav_form_direktversicherung", "bav_als_direktversicherung",
+                                                       "bav_estg_100", "bav_estg_3_63", "bav_title_3_63", "bav_entgeltumwandlung"],
+    "DAEV (AMD)": ["daev_name", "daev_gesellschaft", "daev_vertrieb", "daev_sender", "gesellschaft_axa"],
+    "Email (E00 / A01)": ["email_header", "email_page", "quoted_chain", "reminder_phrase", "supplement_phrase",
+                          "nachbearbeitung_reply", "antrag_form_text"],
+    "Reminder phrases, each (E00)": list(REMINDER_PHRASES),
+    "Supplement phrases, each (A01)": list(SUPPLEMENT_PHRASES),
+}
+ALL_SIGNALS = [name for names in GROUPS.values() for name in names]
+BAV_SIGNALS = ["routing_bav", "dfw_direktversicherung", "dfw_unterstuetzungskasse", "vn_unterstuetzungskasse"]
+BAV_FORM_SIGNALS = ["bav_form_direktversicherung", "bav_estg_100"]
+NORMAL_SSTS = {"A00", "G07", "MAD"}
+# Stacks whose newest email is exported for reading (--samples per group).
+SAMPLE_GROUPS = {
+    "A01": lambda t: t["sst"].eq("A01"),
+    "E00_without_reminder_phrase": lambda t: t["sst"].eq("E00") & t["reminder_phrase"].eq(0),
+    "A00_with_reminder_phrase": lambda t: t["sst"].str.split().map(NORMAL_SSTS.issuperset) & t["reminder_phrase"].gt(0),
+}
+PATTERNS = {name: re.compile(pattern) for name, pattern in PAGE_SIGNALS.items()}
+CHAIN_PATTERN = re.compile(QUOTED_CHAIN)
+REMINDER_PATTERNS = {name: re.compile(pattern) for name, pattern in REMINDER_PHRASES.items()}
+SUPPLEMENT_PATTERNS = {name: re.compile(pattern) for name, pattern in SUPPLEMENT_PHRASES.items()}
+
+
+def newest_message(text):
+    """Text up to the first "Von:" / "From:", or up to the second when the text before the first is only a header."""
+    starts = [match.start() for match in QUOTE_START.finditer(text)]
+    if starts and not MESSAGE_MARKERS.search(text[:starts[0]]):
+        starts = starts[1:]
+    return text[:starts[0]] if starts else text
+
+
+def head(text):
+    """Text before the first "Von:" / "From:": on a continuation page, the rest of the newest message."""
+    match = QUOTE_START.search(text)
+    return text[:match.start()] if match else text
+
+
+def phrase_flags(text):
+    reminders = {name: bool(pattern.search(text)) for name, pattern in REMINDER_PATTERNS.items()}
+    supplements = {name: bool(pattern.search(text)) for name, pattern in SUPPLEMENT_PATTERNS.items()}
+    return {**reminders, **supplements, "reminder_phrase": any(reminders.values()),
+            "supplement_phrase": any(supplements.values())}
+
+
+NO_PHRASES = phrase_flags("")
+
+
+def page_flags(raw_text, has_code):
+    """Signals of one page, the phrases for both cases (the page starts a message or continues one) and the email
+    page features of email_pages.py (they need the raw OCR lines)."""
+    text = normalise(raw_text)
+    top = newest_message(text)
+    flags = {name: bool(pattern.search(text)) for name, pattern in PATTERNS.items()}
+    flags["quoted_chain"] = bool(CHAIN_PATTERN.search(text))
+    flags["nachbearbeitung_text"] = bool(NACHBEARBEITUNG_REPLY.search(text))
+    flags["top_phrases"], flags["top_open"] = phrase_flags(top), top == text
+    flags["head_phrases"], flags["head_open"] = phrase_flags(head(text)), QUOTE_START.search(text) is None
+    flags.update(page_features(raw_text, has_code))
+    return flags
+
+
+def page_signals(ocr_path, paths, codes):
+    """{image_path: page flags} for the pages in paths; the texts are never held in memory."""
+    return {path: page_flags(text, path in codes) for path, text in ocr_rows(ocr_path, paths)}
+
+
+def final_flags(flags, kind, reading):
+    """Signals of one page once its kind is known; reading: the newest message runs on from the page before."""
+    signals = {name: flags[name] for name in [*PATTERNS, "quoted_chain"]}
+    signals["email_page"] = bool(kind)
+    signals["nachbearbeitung_reply"] = bool(kind) and flags["nachbearbeitung_text"]
+    if kind in ("email", "letter"):
+        return {**signals, **flags["top_phrases"]}, flags["top_open"]
+    if kind == "continuation" and reading:
+        return {**signals, **flags["head_phrases"]}, flags["head_open"]
+    return {**signals, **NO_PHRASES}, False
+
+
+def resolve(pages, flags, codes):
+    """{image_path: signals} with the email page kinds of email_pages.py and the phrases of the newest message."""
+    kinds = email_kinds(pages, flags, codes)
+    resolved = {}
+    for _, stack in in_pdf_order(pages).groupby("stack_id", sort=False):
+        reading = False
+        for path in stack["image_path"]:
+            if path not in flags:
+                reading = False
+                continue
+            resolved[path], reading = final_flags(flags[path], kinds[path], reading)
+    return resolved
+
+
+def stack_signals(pages, flags):
+    """One row per stack: MIDs, SSTs, pages, pages with OCR and the number of pages per signal."""
+    page_table = pd.DataFrame.from_dict(flags, orient="index").rename_axis("image_path").reset_index()
+    merged = pages.merge(page_table.assign(ocr=True), on="image_path", how="left")
+    merged[ALL_SIGNALS + ["ocr"]] = merged[ALL_SIGNALS + ["ocr"]].fillna(False).astype(bool)
+    grouped = merged.groupby("stack_id")
+    table = grouped[ALL_SIGNALS].sum()
+    table.insert(0, "mids", grouped["masterindex_id"].agg(lambda s: " ".join(dict.fromkeys(s))))
+    table.insert(1, "sst", grouped["sst"].agg(lambda s: " ".join(sorted(set(s)))))
+    table.insert(2, "pages", grouped.size())
+    table.insert(3, "ocr_pages", grouped["ocr"].sum())
+    table.insert(4, "email_pages", grouped.apply(email_page_locations))
+    return table.reset_index()[["mids", "stack_id", *table.columns[1:]]]
+
+
+def email_page_locations(stack):
+    """MID:pdf page of the email pages, to open them in the original PDF."""
+    email = stack[stack["email_page"]]
+    return " ".join(email["masterindex_id"] + ":" + email["pdf_page_number"])
+
+
+def share_per_sst(table, names):
+    """Percent of stacks per SST with at least one page that has the signal."""
+    share = (table[names] > 0).groupby(table["sst"]).mean().mul(100).round(1)
+    return share.assign(stacks=table.groupby("sst").size())
+
+
+def bav_coverage(table, status_path):
+    """AMB/AMU stacks: kzbAV from the Data Matrix, the Technikblatt bAV signals and the form/email bAV markers."""
+    status = pd.read_csv(status_path, dtype=str, usecols=["stack_id", "kzbAV"])
+    rows = table.merge(status, on="stack_id", how="left")
+    rows = rows[rows["sst"].isin(["AMB", "AMU"])]
+    kzbav = rows["kzbAV"].fillna("").ne("").rename("kzbAV_read")
+    tb_signal = (rows[BAV_SIGNALS] > 0).any(axis=1).rename("ocr_bav_signal")
+    form_signal = (rows[BAV_FORM_SIGNALS] > 0).any(axis=1).rename("form_bav_marker")
+    return pd.crosstab([rows["sst"], kzbav, tb_signal], form_signal)
+
+
+def sample_stacks(table, size, seed=13):
+    """Up to size random stacks per SAMPLE_GROUPS group."""
+    picks = []
+    for group, select in SAMPLE_GROUPS.items():
+        chosen = table[select(table)]
+        chosen = chosen.sample(min(size, len(chosen)), random_state=seed)
+        picks.append(chosen.assign(group=group)[["group", "mids", "stack_id", "sst"]])
+    return pd.concat(picks, ignore_index=True)
+
+
+def email_samples(table, pages, flags, ocr_path, size):
+    """First email page of the sampled stacks: MID:pdf page and its raw OCR text (first 2000 characters)."""
+    picks = sample_stacks(table, size)
+    is_email = pages["image_path"].map(lambda path: flags.get(path, {}).get("email_header", False))
+    first = pages[is_email & pages["stack_id"].isin(picks["stack_id"])].drop_duplicates("stack_id")
+    texts = dict(ocr_rows(ocr_path, set(first["image_path"])))
+    first = first.assign(page=first["masterindex_id"] + ":" + first["pdf_page_number"],
+                         text=first["image_path"].map(texts).str[:2000])
+    return picks.merge(first[["stack_id", "page", "text"]], on="stack_id", how="left")
+
+
+def report(table, config, output):
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", None)
+    table.to_csv(output, index=False)
+    print(f"stacks: {len(table)}  pages without OCR: {(table['pages'] - table['ocr_pages']).sum()}")
+    for title, names in GROUPS.items():
+        print(f"\n{title}: share of stacks with the signal, per SST (%)")
+        print(share_per_sst(table, names).to_string())
+    status_path = config.results_dir / "datamatrix" / "tb_stack_status.csv"
+    if status_path.exists():
+        print("\nAMB / AMU: kzbAV, Technikblatt bAV signals and form/email bAV markers (stacks)")
+        print(bav_coverage(table, status_path).to_string())
+    print(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch-id", required=True)
+    parser.add_argument("--limit-stacks", type=int, help="first N stacks (smoke runs)")
+    parser.add_argument("--samples", type=int, default=30,
+                        help="stacks per sample group whose email text is exported for reading; 0 = none")
+    args = parser.parse_args()
+
+    config = PipelineConfig(batch_id=args.batch_id)
+    out_dir = config.results_dir / "sst_signals"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pages = load_pages(config, args.limit_stacks)
+    codes = code_pages(config.classification_output / "datamatrix_texts.jsonl",
+                       config.classification_output / "datamatrix_fallback.jsonl")
+    flags = resolve(pages, page_signals(config.ocr_text_file, set(pages["image_path"]), codes), codes)
+    table = stack_signals(pages, flags)
+    report(table, config, out_dir / "stack_signals.csv")
+    if args.samples:
+        samples = email_samples(table, pages, flags, config.ocr_text_file, args.samples)
+        samples.to_csv(out_dir / "email_samples.csv", index=False)
+        print(f"email samples (personal data): {samples['group'].value_counts().to_dict()} -> {out_dir / 'email_samples.csv'}")
+
+
+if __name__ == "__main__":
+    main()
