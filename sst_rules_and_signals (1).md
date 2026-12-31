@@ -407,7 +407,7 @@ How it works:
 | Answer | `llm_fallback/response_model.py`: `{"intent": "reminder \| supplement \| new_application \| other \| unclear", "evidence": "<quote>"}`, pydantic with `extra="forbid"`, `strict=True`; reminder and supplement need a quote; one retry when the schema does not match |
 | Quote check | the quote must be found in the email text (letters and digits only, so OCR spacing does not matter, at least 10 characters); otherwise no decision |
 | Decision | reminder → E00 (rule `llm_e00`), supplement → A01 (rule `llm_a01`) replace the SST of the rules; new_application / other / unclear / no quote → the SST of the rules stays |
-| SecureGPT | `llm_fallback/securegpt_client.py` (`axallm` 0.11.1, from the Ausweis extraction, text only): model fixed in the code (`MODEL`, now `gpt-4o-2024-08-06`), `temperature=0.0`, `seed=42`, retries for temporary errors. Each call is a new chat (`remember_chat_history=False`), so no stack sees the text of another stack. The answer comes as `IntentResponse` (`response_model`) |
+| SecureGPT | `llm_fallback/securegpt_client.py` (`axallm` 0.11.1, from the Ausweis extraction; text here, page images only for the signature check of section 8): model fixed in the code (`MODEL`, now `gpt-4o-2024-08-06`), `temperature=0.0`, `seed=42`, retries for temporary errors. Each call is a new chat (`remember_chat_history=False`), so no stack sees the text of another stack. The answer comes as `IntentResponse` (`response_model`) |
 | Cache | `classification_output/llm_intent.jsonl`, key = stack, prompt version (hash of model and prompt) and input hash; a changed prompt or input is asked again, errors are asked again in the next run |
 | Output | `results/<batch>/llm_intent/`: `llm_intent.csv` (`stack_id`, `true_sst`, `rule`, `intent`, `evidence`, `evidence_found`, `decision`, `error`), `stack_sst_final.csv` (rules + LLM, same columns as `stack_sst.csv`) and `sst_scores.json` |
 | Data | the emails hold personal data: SecureGPT only; `llm_inputs_sample.txt` (dry run), `llm_intent.csv` and the cache stay in the batch folder |
@@ -431,14 +431,37 @@ AME and 6,210 of 6,230 A00. Such a page must not count as an incomplete Technikb
 **Signature check for DÄV (`signature/signature_check.py`): tested, not in the final path.** The business says a DÄV
 Antrag without a signature is AMD.
 
+How the test works (run: `README.md`, "Experiment – signature check for DÄV"):
+
+| | |
+|---|---|
+| Stacks | DÄV stacks where no rule fired (`signature_check/daev_intact_stacks.csv`): new batch 396 (395 with an intact Technikblatt, 1 `unknown`; true SST AMD), old batch 399 (A00). 50 per batch drawn (seed 13) |
+| Signature pages | OCR text with "Unterschrift" and "Datum" or "Ort"; found in 385 of 396 AMD and 399 of 399 A00 stacks. At most 4 per stack, the pages with the most "Unterschrift" first |
+| Input | the page image (`normalize_page_image`: short side at least 1,024 px, long side at most 2,400 px, JPEG), `image_detail="high"`; prompt `prompts/signature.md` |
+| Answer | per signature field: `label` (printed label, no names), `role` (versicherungsnehmer, versicherte_person, beitragszahler, kontoinhaber, vermittler, other), `signed` (yes / no / unclear), `electronic`, `date` (filled / empty / no_field); `signature/response_model.py` |
+| Check | Maral compared the answers with the pages by hand (A00 and AMD): the fields and `signed` were read correctly. The result below is no reading error of the LLM |
+| Output | `signature_check/signature_fields.csv` (one row per field, `page` as `MID:pdf_page`); cache `classification_output/signature_llm.jsonl` |
+
+Per stack two measures are used: **no field of a role signed** (`none_yes`) and **at least one field of a role not
+signed** (`any_no`). The second is usual in normal stacks (copies, the customer copy, the proposal), so only the first
+can mean "not signed".
+
 | Test | Result |
 |---|---|
 | AMD with an intact Technikblatt and a signature remark | 19 of about 396; one was in the test and was read correctly (VN and Vermittler not signed) |
-| 50 AMD against 50 A00 (DÄV, intact, at most 4 pages), VN or Vermittler unsigned in the whole stack | 2 of 50 AMD, 2 of 50 A00 |
-| some fields signed, some not ("unclear") | 11 of 50 AMD, 16 of 50 A00: usual in normal stacks |
+| 50 AMD against 50 A00 (DÄV, intact, at most 4 pages), VN or Vermittler unsigned in the whole stack (`none_yes`) | 2 of 50 AMD, 2 of 50 A00; Versicherungsnehmer alone: 1 of 50 AMD, 1 of 50 A00 |
+| some fields signed, some not ("unclear") | 11 of 50 AMD, 16 of 50 A00: usual in normal stacks; Versicherungsnehmer with at least one unsigned field (`any_no`): 7 of 50 AMD, 17 of 50 A00 |
 | stacks with more than 4 signature pages | 135 of 385 AMD, 192 of 399 A00: the limit of 4 is too low for a decision per stack |
 
 The gain is small (19 known stacks, about 1.5 points of AMD recall) and the test does not separate AMD from A00.
+In the Snowflake remarks of these AMD, `tb_broken` ("TB kaputt", "trotz Analyse", Data Matrix) is far more frequent
+than a signature remark (203 of 428 rows), so for most of them the reason is the Technikblatt as AXA reads it, not the
+signature.
+
+Known limits of the prompt: one role per field (a joint field "Versicherungsnehmer / versicherte Person" gets one of
+them), and a date field shared by two signature fields counts only for the field next to it (the other gets
+`no_field`); `signed` is not affected. A revised prompt (list of roles, shared date field, `date` = unclear, stricter
+rule for an electronic signature) was written but not tested, because the test already showed no difference.
 
 ---
 
