@@ -21,14 +21,17 @@ Status: 31.12.2026 (rules and scores of 28.12.2026, unchanged since; test of 30.
 | 5 | `e00_phrase` | E00 | OCR | a reminder phrase in the newest message on the email pages (section 3.1) |
 | 6 | `a01_phrase` | A01 | OCR | a supplement phrase in the newest message on the email pages, or a quoted AXA Nachbearbeitung; **with an Antrag form in the stack only with the quoted Nachbearbeitung** (section 3.2) |
 | 7 | `amd_broken_daev` | AMD | Data Matrix + OCR / `mandantId` | Technikblatt `broken` before the fallback **and** DÄV (section 3.5). After the phrases: AMD is only for a new application |
-| 8 | `a01_no_axa_form` | A01 | structure | an email page **and** no AXA form number (`forms` empty) **and** no Antrag form title in the OCR (`antrag_form_text`: `antrag ?auf ?abschluss`) |
+| 8 | `a01_no_axa_form` | A01 | Data Matrix (AXA01) + OCR | The stack has an email but **no Antrag form**, so it probably only brings extra documents. All three must be true: (1) OCR finds an email header (`email_header` > 0); (2) no AXA form number is read from the small `AXA01` Data Matrix (`forms` is empty); (3) OCR does not find the form title "Antrag auf Abschluss" (`antrag_form_text` = 0) |
 | 9 | `tb_broken_or_missing` | AMD / AME | Data Matrix (+ OCR for DÄV) | Technikblatt `broken` or `no_tb` before the fallback; **AMD** if DÄV (section 3.5), else **AME** |
 | – | `none` | A00 | model | no rule fired |
+
+`antrag_form_text` = pattern `antrag ?auf ?abschluss`. It is a second check for rule 8: the form can be in the stack
+although its small Data Matrix was not read.
 
 **Order (business meeting 16.12.2026, answers 17.12.):**
 1. bAV / U-Kasse are the clearest signals: always AMB / AMU, also with a broken Technikblatt (rules 1-4). AMU before AMB: a U-Kasse document also holds bAV words. § 3 Nr. 63 EStG in the Antrag title is one AMB signal like the others, **not** before U-Kasse (business: "gleich wie 3 / 5").
 2. E00 and A01 from the newest email, including its subject (rules 5-6). A01 has priority over the Antrag SSTs (AMB / AMU / AMD / AME), **not** over E00.
-3. AMD / AME are only for a **new application** with a broken or missing Technikblatt; a reminder or a supplement stays E00 / A01. So `amd_broken_daev` runs after the phrases (simulation on the new batch: +94 / −26 stacks).
+3. AMD / AME are only for a **new application** with a broken or missing Technikblatt; a reminder or a supplement stays E00 / A01. So `amd_broken_daev` runs after the AMU / AMB rules and the phrases. Simulation on the new batch, before the change: 94 stacks become right (78 AMB, 9 E00, 5 A01, 2 AMU) and 26 right AMD become wrong, net +68.
 4. Our own structural rule (rule 8), then the rest with a broken / missing Technikblatt (rule 9).
 
 | | Technikblatt intact | Technikblatt broken / missing |
