@@ -158,3 +158,9 @@ change in `sst_rules.py` steps 3 and 4.
 | `signature_check/` | `daev_intact_stacks.csv` (input), `signature_fields.csv` (one row per signature field, with `page` as `MID:pdf_page`); experiment |
 
 Caches (in `classification_output/`): `datamatrix_texts.jsonl`, `datamatrix_fallback.jsonl`, `ocr_text.jsonl`, `llm_intent.jsonl`, `signature_llm.jsonl`.
+
+## To do
+
+- **Check on a fresh batch:** all SSTs in the production mix, other dates; run once without changing the rules.
+- **Human review with a threshold** (proposal, not built): post_processing is the least certain step, so its decisions
+  should be routed. Details: `sst_rules_and_signals.md`, section 9.

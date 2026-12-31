@@ -298,7 +298,8 @@ Final result (rules + LLM fallback), AOR left out, 28.12.2026: 7,773 of 10,035 s
 
 AMU precision and AMB recall are lower than real: 24 Rückdeckungen for a U-Kasse are labelled AMB, the business says
 always AMU (`sst_rules --label-fixes label_fixes.csv` scores them a second time with the corrected label).
-Precision on this batch is higher than in production, because the batch has almost no A00.
+Precision on this batch is higher than in production, because the batch has no A00 stacks. The table adds up to 10,032
+stacks: the other 3 have several special SSTs (`multi`) and always count as wrong.
 
 How the main changes moved the scores (recall / precision):
 
@@ -348,7 +349,7 @@ A00 that rule 9 already has wrong.
 | # | Error | Effect | Open with |
 |---|---|---|---|
 | 1 | AOR has no rule | left out of the scores (2,487 stacks); in production they still get another SST | lookup in AMA |
-| 2 | AME / AMD with a readable Technikblatt | 413 AMD and 777 AME become A00 (business: about half of all AME and a quarter of AMD have an intact Data Matrix). Reasons: "TB kaputt trotz Analyse"; for DÄV also "Antrag nicht unterschrieben". Other reasons (Ausweis, address) depend on the product and are no general AME / AMD rule. Each AMD has the reason in the comment field (`AD_DOCUMENT.REMARK`, analysis only, not an input) | business: AMD / AME or A00 when we can read the Technikblatt completely? (section 8) |
+| 2 | AME / AMD with a readable Technikblatt | 413 AMD and 777 AME become A00 (business: about half of all AME and a quarter of AMD have an intact Data Matrix). Reasons: "TB kaputt trotz Analyse"; for DÄV also "Antrag nicht unterschrieben". Other reasons (Ausweis, address) depend on the product and are no general AME / AMD rule. Many AMD have the reason in the comment field (`AD_DOCUMENT.REMARK`, analysis only, not an input); for 664 AMD in Snowflake it is empty | business: AMD / AME or A00 when we can read the Technikblatt completely? (section 8) |
 | 3 | Intent of the email | E00 / A01 found on the email page (98-99 % of the missed ones have one), but the text is not understood by regex (reply to a Nachbearbeitung, "wird nachgereicht" in a Neuantrag, E00 without reminder words) | LLM only for rule 9 without an Antrag form (section 7); E00 needs the AMA lookup |
 | 4 | `a01_no_axa_form` is a guess | 0.91 precision on the new batch (553 of 607), no A00 wrong in the old batch; our own rule, not from the business. Of its 26 wrong AMD / AME, 18 have "Neuantrag" in the subject, but so have 38 right A01 (section 3.2) | Nina: does A01 come without an Antrag form? |
 | 5 | Label noise | 24 Rückdeckungen labelled AMB (business: AMU); a private pension (Schicht 3) labelled AMB; AME with a bAV form | Nina / Manuela |
@@ -385,7 +386,8 @@ SecureGPT these stacks keep AMD / AME.
 | `e00_phrase` + `a01_phrase` | new `A00.md` | sample of 292 (all 52 A01 / E00 mix-ups, 120 right ones per rule), 247 answered: A01 +1, E00 +1 | none of the 109 wrong A00 corrected |
 
 - **`a01_phrase` alone** (new `A00.md`, before the condition of 28.12.): `new_application` for 20 of the 32 wrong A00, 18 of
-  44 AMD / AME and 22 of 260 A01. The condition with the Antrag form does the same without an LLM: 29 of 32 A00, 23
+  44 AMD / AME and 22 of 260 A01 (stacks in this LLM result; the rule itself had 307 A01 and 54 AMD / AME, section 3.2).
+  The condition with the Antrag form does the same without an LLM: 29 of 32 A00, 23
   AMD / AME, 23 A01. Half of the wrong A00 that the LLM called `supplement` have only one email page to read.
 - **`none`:** 6,149 of the 6,200 A00 stacks with `none` in the old batch have an email page. At 6.4 % about 390 of them
   become wrong, against about 100 corrected stacks in the whole new batch. The old batch is only about one eighth of
@@ -435,7 +437,7 @@ How the test works (run: `README.md`, "Experiment – signature check for DÄV")
 
 | | |
 |---|---|
-| Stacks | DÄV stacks where no rule fired (`signature_check/daev_intact_stacks.csv`): new batch 396 (395 with an intact Technikblatt, 1 `unknown`; true SST AMD), old batch 399 (A00). 50 per batch drawn (seed 13) |
+| Stacks | DÄV stacks where no rule fired (`signature_check/daev_intact_stacks.csv`): new batch 396 (true SST AMD; 395 with an intact Technikblatt, the other 1 probably `unknown`), old batch 399 (A00). 50 per batch drawn (seed 13) |
 | Signature pages | OCR text with "Unterschrift" and "Datum" or "Ort"; found in 385 of 396 AMD and 399 of 399 A00 stacks. At most 4 per stack, the pages with the most "Unterschrift" first |
 | Input | the page image (`normalize_page_image`: short side at least 1,024 px, long side at most 2,400 px, JPEG), `image_detail="high"`; prompt `prompts/signature.md` |
 | Answer | per signature field: `label` (printed label, no names), `role` (versicherungsnehmer, versicherte_person, beitragszahler, kontoinhaber, vermittler, other), `signed` (yes / no / unclear), `electronic`, `date` (filled / empty / no_field); `signature/response_model.py` |
@@ -448,15 +450,15 @@ can mean "not signed".
 
 | Test | Result |
 |---|---|
-| AMD with an intact Technikblatt and a signature remark | 19 of about 396; one was in the test and was read correctly (VN and Vermittler not signed) |
+| AMD with an intact Technikblatt and a signature remark | 19 of about 396 (21 AMD in all of Snowflake; at least, because many AMD have no remark); one was in the test and was read correctly (VN and Vermittler not signed) |
 | 50 AMD against 50 A00 (DÄV, intact, at most 4 pages), VN or Vermittler unsigned in the whole stack (`none_yes`) | 2 of 50 AMD, 2 of 50 A00; Versicherungsnehmer alone: 1 of 50 AMD, 1 of 50 A00 |
 | some fields signed, some not ("unclear") | 11 of 50 AMD, 16 of 50 A00: usual in normal stacks; Versicherungsnehmer with at least one unsigned field (`any_no`): 7 of 50 AMD, 17 of 50 A00 |
 | stacks with more than 4 signature pages | 135 of 385 AMD, 192 of 399 A00: the limit of 4 is too low for a decision per stack |
 
 The gain is small (19 known stacks, about 1.5 points of AMD recall) and the test does not separate AMD from A00.
 In the Snowflake remarks of these AMD, `tb_broken` ("TB kaputt", "trotz Analyse", Data Matrix) is far more frequent
-than a signature remark (203 of 428 rows), so for most of them the reason is the Technikblatt as AXA reads it, not the
-signature.
+than a signature remark (203 of 428 rows, 47 %; one stack can have several rows). So the most frequent known reason is the
+Technikblatt as AXA reads it, not the signature.
 
 Known limits of the prompt: one role per field (a joint field "Versicherungsnehmer / versicherte Person" gets one of
 them), and a date field shared by two signature fields counts only for the field next to it (the other gets
@@ -486,5 +488,23 @@ Not in the email:
 6. Is the class after the Analyse (still 40) available in production?
 7. Lookup in AMA for E00, AOR, AME and AMD: when is it available?
 
-**Still to do:** a check on a fresh batch (all SSTs in the production mix, other dates), run once without changing the
-rules. The rules and the LLM group were chosen on the two batches above, so new data can give lower scores.
+**Still to do:**
+
+1. A check on a fresh batch (all SSTs in the production mix, other dates), run once without changing the rules. The
+   rules and the LLM group were chosen on the two batches above, so new data can give lower scores.
+2. **Human review with a threshold** (proposal of 31.12.2026, not built). The rules give no probability, so the
+   confidence of a decision would be:
+   - the **precision of the rule** that decided (per rule and predicted SST), measured on a mix like production (both
+     batches weighted by the real SST frequencies, better a fresh batch). On the new batch alone precision is too high,
+     because it has no A00 stacks;
+   - lowered by **signs of doubt** in the stack: DÄV only from OCR (no `mandantId`), `tb_status` = `unknown`, E00 and A01
+     phrases together, an Antrag form together with an A01 phrase, `a01_no_axa_form` (a guess), the LLM disagreeing
+     with the rule.
+
+   Decisions below the threshold go to a clerk. The threshold is chosen with the business from the review capacity:
+   for each threshold, the share of stacks sent to review against the precision of the automatic rest. The PnC
+   pipeline routes pages with a threshold in the same way.
+
+   Limit: a threshold only catches wrong decisions of a rule. The largest error group (about 1,190 AMD / AME predicted
+   as A00, section 5) ends with `none`, where no rule fired and no sign is seen; these would only reach review if every
+   A00 did. That group still needs the answer of the business (section 9, question 1).
